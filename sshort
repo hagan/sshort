@@ -989,7 +989,7 @@ COMMANDS:
     help                Show this help
     version             Show version
     commands            List all commands
-    shell-init          Output shell integration code
+    shell-init [SHELL]  Output shell integration code (bash or zsh; auto-detected)
 
 OPTIONS:
     -O, --option=OPT    Add certificate option (e.g., source-address=10.0.0.0/8)
@@ -1046,9 +1046,18 @@ EOF
 }
 
 sshort_shell_init() {
-    # Detect shell
-    local shell_name
-    shell_name=$(basename "${SHELL:-bash}")
+    # Detect shell: explicit argument, then the shell that invoked us
+    # ($SHELL is the login shell, which is wrong for zsh started from bash),
+    # then $SHELL
+    local shell_name="${1:-}"
+    if [[ -z "$shell_name" ]]; then
+        shell_name=$(ps -o comm= -p "$PPID" 2>/dev/null)
+        shell_name="${shell_name#-}"
+        case "$shell_name" in
+            bash|zsh) ;;
+            *) shell_name=$(basename "${SHELL:-bash}") ;;
+        esac
+    fi
 
     cat << 'EOF'
 # sshort shell integration
@@ -1094,6 +1103,8 @@ EOF
             for dir in "${completion_dirs[@]}"; do
                 if [[ -d "$dir" ]] && [[ -r "${dir}/_sshort" ]]; then
                     echo "fpath=(\"${dir}\" \$fpath)"
+                    # If compinit already ran, register the completion now
+                    echo "(( \$+functions[compdef] )) && { autoload -Uz _sshort; compdef _sshort sshort; }"
                     return
                 fi
             done
@@ -1136,7 +1147,8 @@ main() {
             sshort_commands
             ;;
         shell-init)
-            sshort_shell_init
+            shift
+            sshort_shell_init "$@"
             ;;
         status|st)
             shift

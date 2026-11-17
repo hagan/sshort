@@ -164,6 +164,14 @@ This adds aliases:
 - `sshcerts` - Show certificate status
 - `sshort-4h`, `sshort-8h`, `sshort-12h`, `sshort-24h` - Quick validity presets
 
+It also loads tab completion for the shell that runs it. The shell is detected
+from the calling process, so zsh started from a bash login shell gets zsh
+completions. To override the detection, name the shell:
+
+```bash
+eval "$(sshort shell-init zsh)"   # or bash
+```
+
 ## Certificate Options
 
 ```bash
