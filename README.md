@@ -57,7 +57,8 @@ sshort github +8h -O no-port-forwarding # Certificate options
 # Management
 sshort status               # Show certificate status
 sshort clean                # Remove expired certificates
-sshort remove github        # Remove specific certificate
+sshort clean --dry-run      # Show what would be removed
+sshort remove github        # Remove a target's key, public key and certificate
 
 # YubiKey
 sshort yubikey list         # Show YubiKey configuration
@@ -85,6 +86,9 @@ default_validity = +8h
 
 # Where to store day keys
 key_dir = ~/.ssh/keys
+
+# Program that shows the YubiKey touch prompt when there is no terminal
+# askpass = ~/bin/ssh-touch-notify
 
 # GitHub target
 [github]
@@ -171,6 +175,23 @@ completions. To override the detection, name the shell:
 ```bash
 eval "$(sshort shell-init zsh)"   # or bash
 ```
+
+## Signing Without a Terminal
+
+From a non-interactive shell (cron, an editor, an agent) the "touch your
+YubiKey" prompt has nowhere to appear, and an untouched key makes `ssh-keygen`
+fail with the misleading `Couldn't certify key: invalid format`.
+
+Point sshort at an askpass program that notifies you instead. It is looked up
+in `SSHORT_ASKPASS`, then the `askpass` config key, then `SSH_ASKPASS`, and is
+used only for the signing call and only when stdin is not a terminal:
+
+```bash
+export SSHORT_ASKPASS=~/bin/ssh-touch-notify   # any executable that alerts you
+```
+
+On macOS, signing uses Homebrew's `ssh-keygen` when it is installed, because
+Apple's `/usr/bin/ssh-keygen` has no security-key support.
 
 ## Certificate Options
 

@@ -226,6 +226,42 @@ _sshort_key_path() {
     echo "$key_dir/id_ed25519_day_${target}"
 }
 
+# Reject target names that are flags or could build paths outside the key dir
+_sshort_validate_target() {
+    local target="$1"
+    if [[ -z "$target" || "$target" == -* || "$target" == *..* || ! "$target" =~ ^[A-Za-z0-9._@-]+$ ]]; then
+        _sshort_error "Invalid target name: '$target'"
+        return 1
+    fi
+}
+
+# ssh-keygen to use for CA signing. Apple's /usr/bin/ssh-keygen has no
+# security-key support, so prefer Homebrew's on macOS instead of PATH order.
+_sshort_sk_keygen() {
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        local candidate
+        for candidate in /opt/homebrew/bin/ssh-keygen /usr/local/bin/ssh-keygen; do
+            if [[ -x "$candidate" ]]; then
+                echo "$candidate"
+                return
+            fi
+        done
+    fi
+    echo "ssh-keygen"
+}
+
+# Askpass program used to surface the YubiKey touch prompt when there is no
+# terminal: SSHORT_ASKPASS, then the config key "askpass", then SSH_ASKPASS.
+_sshort_get_askpass() {
+    local askpass="${SSHORT_ASKPASS:-}"
+    [[ -z "$askpass" ]] && askpass=$(_sshort_config_get "" "askpass" "")
+    [[ -z "$askpass" ]] && askpass="${SSH_ASKPASS:-}"
+    askpass="${askpass/#\~/$HOME}"
+    if [[ -n "$askpass" && -x "$askpass" ]]; then
+        echo "$askpass"
+    fi
+}
+
 # =============================================================================
 # Validity Conversion
 # =============================================================================
@@ -273,6 +309,7 @@ _sshort_validity_to_seconds() {
 # Generate a new day key (passwordless)
 sshort_keygen() {
     local target="${1:-generic}"
+    _sshort_validate_target "$target" || return 1
     local key_path
     key_path=$(_sshort_key_path "$target")
     local key_date
@@ -358,15 +395,26 @@ sshort_sign() {
     if [[ "$target" == "all" ]]; then
         local targets
         targets=$(_sshort_get_targets) || return 1
+        # Pass sign-time options on to each target
+        local forward_args=()
+        local opt
+        for opt in "${cli_options[@]}"; do
+            forward_args+=("--option=$opt")
+        done
+        if [[ -n "$override_principals" ]]; then
+            forward_args+=("--principal=$override_principals")
+        fi
         local t
         echo "$targets" | tr ',' '\n' | while read -r t; do
             t=$(echo "$t" | xargs)  # trim whitespace
             [[ -z "$t" ]] && continue
-            sshort_sign "$t" "$validity" || return 1
+            sshort_sign "$t" "$validity" "${forward_args[@]}" || return 1
             echo ""
         done
         return 0
     fi
+
+    _sshort_validate_target "$target" || return 1
 
     # Get key path and principals
     local key_path
@@ -421,13 +469,25 @@ sshort_sign() {
     echo "👆 Touch YubiKey when it blinks..."
 
     # Build ssh-keygen command
-    local keygen_cmd=(ssh-keygen -s "$ca_key" -I "$key_id" -n "$principals" -V "$validity")
+    local keygen_cmd=("$(_sshort_sk_keygen)" -s "$ca_key" -I "$key_id" -n "$principals" -V "$validity")
     for opt in "${all_options[@]}"; do
         keygen_cmd+=(-O "$opt")
     done
     keygen_cmd+=("${key_path}.pub")
 
-    if "${keygen_cmd[@]}"; then
+    # Without a terminal the touch prompt is invisible, so route it through an
+    # askpass program. SSH_ASKPASS_REQUIRE=force is needed because ssh-keygen
+    # otherwise only uses askpass when DISPLAY is set. Scoped to this call.
+    local sign_env=()
+    local askpass=""
+    if [[ ! -t 0 ]]; then
+        askpass=$(_sshort_get_askpass)
+        if [[ -n "$askpass" ]]; then
+            sign_env=("SSH_ASKPASS=$askpass" "SSH_ASKPASS_REQUIRE=force")
+        fi
+    fi
+
+    if env "${sign_env[@]}" "${keygen_cmd[@]}"; then
         echo "✅ Certificate created: ${key_path}-cert.pub"
         echo "   Valid for: $validity from now"
         echo "   Principal: $principals"
@@ -439,6 +499,13 @@ sshort_sign() {
         fi
     else
         _sshort_error "Failed to sign certificate"
+        echo "   ssh-keygen reports an aborted security-key operation as" >&2
+        echo "   \"Couldn't certify key: invalid format\". Check that the YubiKey is" >&2
+        echo "   plugged in and was touched in time." >&2
+        if [[ ! -t 0 && -z "$askpass" ]]; then
+            echo "   No terminal here, so the touch prompt was not shown. Set SSHORT_ASKPASS" >&2
+            echo "   (or \"askpass\" in the config) to a program that notifies you." >&2
+        fi
         return 1
     fi
 }
@@ -463,6 +530,8 @@ sshort_add() {
         done
         return 0
     fi
+
+    _sshort_validate_target "$target" || return 1
 
     local key_path
     key_path=$(_sshort_key_path "$target")
@@ -587,17 +656,34 @@ _sshort_status_target() {
 }
 
 sshort_clean() {
-    local target="${1:-all}"
+    local target=""
     local dry_run=0
     local remove_all=0
 
-    # Parse flags
+    # Parse arguments: flags may appear before or after the target
+    local arg
     for arg in "$@"; do
         case "$arg" in
             --dry-run|-n) dry_run=1 ;;
             --all|-a) remove_all=1 ;;
+            -*)
+                _sshort_error "Unknown option for clean: $arg"
+                echo "   Usage: sshort clean [target] [--all] [--dry-run]" >&2
+                return 1
+                ;;
+            *)
+                if [[ -n "$target" ]]; then
+                    _sshort_error "Only one target allowed (got '$target' and '$arg')"
+                    return 1
+                fi
+                target="$arg"
+                ;;
         esac
     done
+    [[ -z "$target" ]] && target="all"
+    if [[ "$target" != "all" ]]; then
+        _sshort_validate_target "$target" || return 1
+    fi
 
     echo "🧹 Cleaning sshort certificates..."
 
@@ -624,15 +710,14 @@ _sshort_clean_target() {
     local key_path
     key_path=$(_sshort_key_path "$target")
 
-    if [[ ! -f "${key_path}-cert.pub" ]]; then
-        return
-    fi
-
     local should_remove=0
 
     if [[ $remove_all -eq 1 ]]; then
-        should_remove=1
-    else
+        # Remove whatever is left of the key, public key and certificate
+        if [[ -e "$key_path" || -e "${key_path}.pub" || -e "${key_path}-cert.pub" ]]; then
+            should_remove=1
+        fi
+    elif [[ -f "${key_path}-cert.pub" ]]; then
         # Check if expired
         local cert_info
         cert_info=$(ssh-keygen -L -f "${key_path}-cert.pub" 2>/dev/null)
@@ -976,7 +1061,8 @@ COMMANDS:
     (no args)           Show certificate status
     <target> [+validity] Create certificate for target
     status [target]     Show certificate status
-    clean [--all]       Remove expired certificates (--all = all certs)
+    clean [target] [--all] [--dry-run]
+                        Remove expired certificates (--all = all certs)
     remove <target>     Remove specific certificate
 
     yubikey list        Show YubiKey configuration
@@ -1025,7 +1111,7 @@ sshort commands:
   Main:
     sshort [target] [+validity]    Create certificate (default command)
     sshort status [target]         Show certificate status
-    sshort clean [--all]           Remove expired certificates
+    sshort clean [target] [--all]  Remove expired certificates
     sshort remove <target>         Remove specific certificate
 
   YubiKey:
@@ -1135,6 +1221,14 @@ main() {
         return
     fi
 
+    # Sign-time flags in first position apply to all targets
+    case "$cmd" in
+        -S|--source-ip|--auto-ip|-O*|--option=*|--principal=*|-p=*)
+            sshort_setup all "$@"
+            return
+            ;;
+    esac
+
     # Route commands
     case "$cmd" in
         help|--help|-h)
@@ -1191,6 +1285,11 @@ main() {
         keygen)
             shift
             sshort_keygen "$@"
+            ;;
+        -*)
+            _sshort_error "Unknown option: $cmd"
+            echo "   Run: sshort help" >&2
+            return 1
             ;;
         *)
             # Assume it's a target
