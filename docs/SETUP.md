@@ -270,7 +270,15 @@ Completion files are looked up in `completions/` next to the `sshort` script
 
 ### dcfg-tsb Integration
 
-If using dcfg-tsb, sshort is automatically integrated via `shell/posix/modules/sshort.sh`.
+dcfg-tsb does not ship a sshort module. Add the `eval` line to its untracked
+local override files, which `.bashrc` and `.zshrc` source last:
+
+```bash
+# ~/.dcfg-tsb/shell/bash/.bashrc.local and ~/.dcfg-tsb/shell/zsh/.zshrc.local
+if command -v sshort >/dev/null 2>&1; then
+    eval "$(sshort shell-init)"
+fi
+```
 
 ## Daily Workflow
 
