@@ -42,6 +42,7 @@ _sshort() {
         'status:Show certificate status'
         'clean:Remove expired certificates'
         'remove:Remove specific certificate'
+        'inventory:List every day key on disk'
         'config:Configuration management'
         'yubikey:YubiKey management'
         'doctor:Diagnose setup issues'

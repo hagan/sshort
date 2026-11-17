@@ -59,6 +59,9 @@ sshort status               # Show certificate status
 sshort clean                # Remove expired certificates
 sshort clean --dry-run      # Show what would be removed
 sshort remove github        # Remove a target's key, public key and certificate
+sshort inventory            # List every day key on disk, configured or orphan
+sshort clean --orphans      # Preview removal of day keys no longer in the config
+sshort clean --orphans --force   # Remove them
 
 # YubiKey
 sshort yubikey list         # Show YubiKey configuration

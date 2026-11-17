@@ -655,10 +655,180 @@ _sshort_status_target() {
     [[ -n "$principals_line" ]] && echo "   $principals_line"
 }
 
+# Day-key targets present on disk, one per line, deduped. Derived from any of
+# the key, public key or certificate, so leftovers missing a file still appear.
+_sshort_scan_disk_targets() {
+    local key_dir
+    key_dir=$(_sshort_get_key_dir)
+    [[ -d "$key_dir" ]] || return 0
+    local f name
+    for f in "$key_dir"/id_ed25519_day_*; do
+        [[ -e "$f" ]] || continue
+        name="${f##*/}"
+        name="${name%-cert.pub}"
+        name="${name%.pub}"
+        echo "${name#id_ed25519_day_}"
+    done | sort -u
+}
+
+# Returns 0 if the target is listed in the config "targets" key
+_sshort_is_configured() {
+    local needle="$1"
+    local targets t
+    targets=$(_sshort_config_get "" "targets" "")
+    while read -r t; do
+        t=$(echo "$t" | xargs)
+        [[ "$t" == "$needle" ]] && return 0
+    done < <(echo "$targets" | tr ',' '\n')
+    return 1
+}
+
+# Returns 0 for key files cleanup must never remove: anything named as a CA
+# key in the config (global or per-YubiKey) and the conventional "ca" target.
+_sshort_is_preserved() {
+    local target="$1"
+    [[ "$target" == "ca" || "$target" == "CA" ]] && return 0
+    local key_path ca
+    key_path=$(_sshort_key_path "$target")
+    while read -r ca; do
+        ca="${ca/#\~/$HOME}"
+        [[ "$ca" == "$key_path" || "$ca" == "${key_path}.pub" ]] && return 0
+    done < <(sed -n 's/^[[:space:]]*ca_key[[:space:]]*=[[:space:]]*//p' "$SSHORT_CONFIG_FILE" 2>/dev/null | sed 's/[[:space:]]*$//')
+    return 1
+}
+
+# Certificate state: valid, EXPIRED, unreadable or no-cert
+_sshort_cert_state() {
+    local cert_path="$1"
+    if [[ ! -f "$cert_path" ]]; then
+        echo "no-cert"
+        return
+    fi
+    local valid_line
+    valid_line=$(ssh-keygen -L -f "$cert_path" 2>/dev/null | grep "Valid:") || true
+    if [[ -z "$valid_line" ]]; then
+        echo "unreadable"
+        return
+    fi
+    local to_date to_epoch now_epoch
+    to_date=$(echo "$valid_line" | sed 's/.*to //')
+    to_epoch=$(date -d "$to_date" +%s 2>/dev/null || date -j -f "%Y-%m-%dT%H:%M:%S" "$to_date" +%s 2>/dev/null) || true
+    now_epoch=$(date +%s)
+    if [[ -n "$to_epoch" && $now_epoch -gt $to_epoch ]]; then
+        echo "EXPIRED"
+    else
+        echo "valid"
+    fi
+}
+
+# Which of the key, public key and certificate exist for a target
+_sshort_target_files() {
+    local key_path="$1"
+    local files=""
+    [[ -f "$key_path" ]] && files+="priv "
+    [[ -f "${key_path}.pub" ]] && files+="pub "
+    [[ -f "${key_path}-cert.pub" ]] && files+="cert"
+    echo "${files% }"
+}
+
+# Read-only listing of every day key on disk, configured or not
+sshort_inventory() {
+    local key_dir
+    key_dir=$(_sshort_get_key_dir)
+    if [[ ! -d "$key_dir" ]]; then
+        _sshort_error "Day key directory not found: $key_dir"
+        return 1
+    fi
+
+    echo "📋 sshort Day Key Inventory"
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    echo "Key dir:    $key_dir"
+    echo "Configured: $(_sshort_config_get "" "targets" "(none)")"
+    echo ""
+
+    local configured=0 orphans=0 valid=0 expired=0 nocert=0
+    local target cfg state key_path
+
+    printf "%-22s  %-10s  %-10s  %s\n" "TARGET" "CONFIG" "CERT" "FILES"
+    printf "%-22s  %-10s  %-10s  %s\n" "----------------------" "----------" "----------" "-----"
+
+    while IFS= read -r target; do
+        [[ -z "$target" ]] && continue
+        key_path=$(_sshort_key_path "$target")
+
+        if _sshort_is_preserved "$target"; then
+            printf "%-22s  %-10s  %-10s  %s\n" "$target" "CA-KEY" "-" "$(_sshort_target_files "$key_path") (preserved)"
+            continue
+        fi
+
+        if _sshort_is_configured "$target"; then
+            cfg="configured"
+            configured=$((configured + 1))
+        else
+            cfg="ORPHAN"
+            orphans=$((orphans + 1))
+        fi
+
+        state=$(_sshort_cert_state "${key_path}-cert.pub")
+        case "$state" in
+            valid) valid=$((valid + 1)) ;;
+            no-cert) nocert=$((nocert + 1)) ;;
+            *) expired=$((expired + 1)) ;;
+        esac
+
+        printf "%-22s  %-10s  %-10s  %s\n" "$target" "$cfg" "$state" "$(_sshort_target_files "$key_path")"
+    done < <(_sshort_scan_disk_targets)
+
+    echo ""
+    echo "Summary: $configured configured, $orphans orphan; $valid valid, $expired expired, $nocert no-cert"
+    if [[ $orphans -gt 0 ]]; then
+        echo ""
+        echo "💡 Orphans are on disk but not in the config:"
+        echo "   sshort clean --orphans           # preview orphan removal"
+        echo "   sshort clean --orphans --force   # remove orphan keys and certificates"
+    fi
+}
+
+# Remove day keys that are on disk but no longer in the config.
+# Previews unless force is set, since this deletes private keys.
+_sshort_clean_orphans() {
+    local only="$1"
+    local force="$2"
+    local found=0
+    local target key_path
+
+    while IFS= read -r target; do
+        [[ -z "$target" ]] && continue
+        [[ -n "$only" && "$target" != "$only" ]] && continue
+        _sshort_is_configured "$target" && continue
+        key_path=$(_sshort_key_path "$target")
+        if _sshort_is_preserved "$target"; then
+            echo "   Preserved: $target (CA key)"
+            continue
+        fi
+        found=$((found + 1))
+        if [[ $force -eq 1 ]]; then
+            rm -f "$key_path" "${key_path}.pub" "${key_path}-cert.pub"
+            echo "   Removed: $target"
+        else
+            echo "   Would remove: $target ($(_sshort_target_files "$key_path"))"
+        fi
+    done < <(_sshort_scan_disk_targets)
+
+    if [[ $found -eq 0 ]]; then
+        echo "   No orphan targets found."
+    elif [[ $force -eq 0 ]]; then
+        echo ""
+        echo "💡 Preview only. To remove, re-run with --force"
+    fi
+}
+
 sshort_clean() {
     local target=""
     local dry_run=0
     local remove_all=0
+    local orphans=0
+    local force=0
 
     # Parse arguments: flags may appear before or after the target
     local arg
@@ -666,9 +836,12 @@ sshort_clean() {
         case "$arg" in
             --dry-run|-n) dry_run=1 ;;
             --all|-a) remove_all=1 ;;
+            --orphans|-o) orphans=1 ;;
+            --force|-f) force=1 ;;
             -*)
                 _sshort_error "Unknown option for clean: $arg"
                 echo "   Usage: sshort clean [target] [--all] [--dry-run]" >&2
+                echo "          sshort clean --orphans [target] [--force]" >&2
                 return 1
                 ;;
             *)
@@ -683,6 +856,26 @@ sshort_clean() {
     [[ -z "$target" ]] && target="all"
     if [[ "$target" != "all" ]]; then
         _sshort_validate_target "$target" || return 1
+    fi
+
+    if [[ $orphans -eq 0 && $force -eq 1 ]]; then
+        _sshort_error "--force only applies with --orphans"
+        return 1
+    fi
+
+    if [[ $orphans -eq 1 ]]; then
+        local only=""
+        if [[ "$target" != "all" ]]; then
+            if _sshort_is_configured "$target"; then
+                _sshort_error "'$target' is configured; --orphans only removes targets not in the config"
+                return 1
+            fi
+            only="$target"
+        fi
+        [[ $dry_run -eq 1 ]] && force=0
+        echo "🧹 Cleaning orphan day keys..."
+        _sshort_clean_orphans "$only" "$force"
+        return
     fi
 
     echo "🧹 Cleaning sshort certificates..."
@@ -1063,7 +1256,11 @@ COMMANDS:
     status [target]     Show certificate status
     clean [target] [--all] [--dry-run]
                         Remove expired certificates (--all = all certs)
+    clean --orphans [target] [--force]
+                        Remove day keys no longer in the config (previews
+                        unless --force is given)
     remove <target>     Remove specific certificate
+    inventory           List every day key on disk (configured or orphan)
 
     yubikey list        Show YubiKey configuration
 
@@ -1112,7 +1309,9 @@ sshort commands:
     sshort [target] [+validity]    Create certificate (default command)
     sshort status [target]         Show certificate status
     sshort clean [target] [--all]  Remove expired certificates
+    sshort clean --orphans         Remove day keys not in the config
     sshort remove <target>         Remove specific certificate
+    sshort inventory               List every day key on disk
 
   YubiKey:
     sshort yubikey list            Show YubiKey configuration
@@ -1259,6 +1458,9 @@ main() {
         config)
             shift
             sshort_config "$@"
+            ;;
+        inventory|inv)
+            sshort_inventory
             ;;
         doctor)
             sshort_doctor
