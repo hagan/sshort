@@ -247,30 +247,26 @@ ssh-keygen -L -f ~/.ssh/keys/id_ed25519_day_myserver-cert.pub
 
 ## Shell Integration
 
-### Bash
-
-Add to `~/.bashrc`:
+Add to `~/.bashrc` or `~/.zshrc`:
 
 ```bash
-# sshort integration
+# sshort integration (aliases and tab completion)
 eval "$(sshort shell-init)"
-
-# Optional: Load completions
-source /path/to/sshort/completions/sshort.bash
 ```
 
-### Zsh
-
-Add to `~/.zshrc`:
+This loads completion for the shell that runs it, so no separate completion
+setup is needed. The shell is detected from the calling process; to override
+it, name the shell:
 
 ```bash
-# sshort integration
-eval "$(sshort shell-init)"
-
-# Optional: Add completions to fpath
-fpath=(/path/to/sshort/completions $fpath)
-autoload -Uz compinit && compinit
+eval "$(sshort shell-init zsh)"   # or bash
 ```
+
+In zsh the line works before or after `compinit`.
+
+Completion files are looked up in `completions/` next to the `sshort` script
+(symlinks are resolved), then `../share/sshort/completions`,
+`~/.local/share/sshort/completions` and `/usr/local/share/sshort/completions`.
 
 ### dcfg-tsb Integration
 
